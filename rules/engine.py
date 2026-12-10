@@ -42,6 +42,7 @@ class RuleEngine:
         self.rules: list[dict] = []
         self.facts_needed: list[str] = []
         self.history = History()
+        self._installed = False
 
     # -------------------------------------------------------------- ruleset
     def set_ruleset(self, ruleset: dict) -> None:
@@ -70,10 +71,16 @@ class RuleEngine:
                         seen.add(name)
                         needed.append(name)
         except Exception as e:  # pragma: no cover - last resort
-            if not self.rules:
-                self.default = {"decision": "APPROVE", "reason": "NONE"}
+            if not self._installed:
+                # first ruleset of the night failed: keep ITS default, no rules (Rule Language 1.8)
+                d = ruleset.get("default") if isinstance(ruleset, dict) else None
+                if isinstance(d, dict):
+                    self.default = {"decision": d.get("decision", "APPROVE"), "reason": d.get("reason", "NONE")}
+                self.rules, self.facts_needed = [], []
+                self._installed = True
             raise CompilationError(str(e))
         self.default, self.rules, self.facts_needed = default, compiled, needed
+        self._installed = True
 
     # -------------------------------------------------------------- evaluation
     def evaluate(self, event: dict, available_balance: int, confirmed_fraud_payees) -> RuleOutcome:
