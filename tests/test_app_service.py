@@ -1,10 +1,15 @@
 import asyncio
 from datetime import datetime, timedelta
+from pathlib import Path
+import sys
+from threading import Event
 
 import httpx
 import pytest
 
-from app import bank
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app import bank, main
 from app.main import create_app
 from rules import CompilationError, RuleOutcome
 
@@ -102,6 +107,19 @@ def test_out_of_order_replay_pending_duplicate_and_gap():
         assert await send(client, reordered) == first
         changed_time = {**transfer(3), "received_at": "2026-12-10T22:30:04+06:00"}
         assert await send(client, changed_time, 409) == {"error": "PAYLOAD_MISMATCH"}
+
+    run(scenario)
+
+
+def test_invalid_gap_filler_leaves_the_slot_missing():
+    async def scenario(client):
+        await send(client, start(gap_ms=160))
+        future = asyncio.create_task(send(client, transfer(3)))
+        await asyncio.sleep(0.03)
+        assert await send(client, transfer(2, 0), 400) == {"error": "INVALID_FIELD"}
+        assert not future.done()
+        assert (await asyncio.wait_for(future, timeout=1))["balance_after"] == 90
+        assert await send(client, transfer(2), 409) == {"error": "STALE_SEQ"}
 
     run(scenario)
 
@@ -250,10 +268,31 @@ def test_holds_verdicts_internal_transfers_and_freeze(monkeypatch):
         assert freeze["actions"] == [{"type": "FREEZE", "account_id": "A-1"}]
         frozen = await send(client, transfer(14, 100, ts="2026-12-10T23:00:14+06:00"))
         assert (frozen["reason_codes"], frozen["balance_after"]) == (["ACCOUNT_FROZEN"], 40)
+        assert frozen["matched_rules"] == frozen["actions"] == []
         incoming = await send(client, salary(15, 2**33, ts="2026-12-10T23:00:15+06:00"))
         assert (incoming["decision"], incoming["balance_after"]) == ("APPROVE", 40 + 2**33)
         assert [call[1] for call in calls if call[0] == "record"] == list(range(1, 16))
         assert [call[1] for call in calls if call[0] == "evaluate"] == [2, 6, 7, 8, 11, 13]
+
+    run(scenario)
+
+
+def test_verdict_marks_approved_and_declined_transfer_payees(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bank, "RuleEngine", lambda: ObservedEngine(calls))
+
+    async def scenario(client):
+        await send(client, start())
+        approved = await send(client, transfer(2, 30, payee="X-2"))
+        assert approved["decision"] == "APPROVE"
+        assert approved["facts"]["counterparty.confirmed_fraud"] is False
+        assert (await send(client, transfer(3, 80, payee="X-3")))["decision"] == "DECLINE"
+        assert await send(client, verdict(4, 2, "FRAUD")) == ACK
+        assert await send(client, verdict(5, 3, "FRAUD")) == ACK
+        for seq, payee, balance in [(6, "X-2", 60), (7, "X-3", 50)]:
+            result = await send(client, transfer(seq, payee=payee))
+            assert result["facts"]["counterparty.confirmed_fraud"] is True
+            assert result["balance_after"] == balance
 
     run(scenario)
 
@@ -277,5 +316,63 @@ def test_compilation_failure_is_stored_and_history_is_ordered(monkeypatch):
         assert (await send(client, original))["decision"] == "HOLD"
         assert (await send(client, transfer(6)))["decision"] == "DECLINE"
         assert [call[1] for call in calls if call[0] == "record"] == list(range(1, 7))
+
+    run(scenario)
+
+
+def test_unexpected_bank_crash_resolves_waiters_and_advances(monkeypatch):
+    original = bank.Bank.process
+    failed_calls = []
+
+    def crash_once(self, payload, deadline):
+        if payload["seq"] == 2:
+            failed_calls.append(payload["seq"])
+            raise RuntimeError("simulated bank fault")
+        return original(self, payload, deadline)
+
+    monkeypatch.setattr(bank.Bank, "process", crash_once)
+
+    async def scenario(client):
+        await send(client, start(gap_ms=2_000))
+        later = asyncio.create_task(send(client, transfer(3)))
+        await asyncio.sleep(0.03)
+        assert not later.done()
+        failed = transfer(2)
+        error = {"error": "PROCESSING_FAILED"}
+        assert await send(client, failed, 503) == error
+        assert await send(client, failed, 503) == error
+        assert await send(client, transfer(2, 20), 409) == {"error": "PAYLOAD_MISMATCH"}
+        assert (await asyncio.wait_for(later, timeout=1))["balance_after"] == 90
+        assert failed_calls == [2]
+
+    run(scenario)
+
+
+def test_slow_rules_respect_request_deadline_without_late_debit(monkeypatch):
+    release = Event()
+    entered = Event()
+    monkeypatch.setattr(main, "REQUEST_TIMEOUT", 0.2)
+    monkeypatch.setattr(main, "PROCESSING_TIMEOUT", 0.15)
+
+    class SlowEngine(ObservedEngine):
+        def evaluate(self, payload, available_balance, confirmed_fraud_payees):
+            if payload["seq"] == 2:
+                entered.set()
+                release.wait(timeout=2)
+            return super().evaluate(payload, available_balance, confirmed_fraud_payees)
+
+    monkeypatch.setattr(bank, "RuleEngine", lambda: SlowEngine([]))
+
+    async def scenario(client):
+        await send(client, start())
+        blocked = transfer(2, 30)
+        try:
+            error = await asyncio.wait_for(send(client, blocked, 503), timeout=0.8)
+            assert error == {"error": "PROCESSING_FAILED"}
+            assert entered.is_set()
+        finally:
+            release.set()
+        assert await send(client, blocked, 503) == error
+        assert (await send(client, transfer(3)))["balance_after"] == 90
 
     run(scenario)

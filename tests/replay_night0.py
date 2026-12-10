@@ -55,7 +55,7 @@ def compare(delivery, response, ignore_facts):
             problems.append(f"{field}: missing, expected {expected[field]!r}")
         elif field not in expected:
             problems.append(f"{field}: unexpected value {body[field]!r}")
-        elif body[field] != expected[field]:
+        elif json.dumps(body[field], sort_keys=True) != json.dumps(expected[field], sort_keys=True):
             problems.append(f"{field}: expected {expected[field]!r}, got {body[field]!r}")
     return problems
 
@@ -72,7 +72,7 @@ async def replay(base_url, ignore_facts, literal_session):
         base_url = "http://night-watch"
     failures = 0
     async with httpx.AsyncClient(base_url=base_url, transport=transport, timeout=8) as client:
-        health = await client.get("/health")
+        health = await client.get("/health", timeout=90)
         if health.status_code != 200 or health.json() != {"status": "ok"}:
             raise SystemExit(f"/health did not report ready: {health.status_code} {health.text}")
 
