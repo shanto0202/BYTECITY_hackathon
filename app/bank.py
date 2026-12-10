@@ -1,11 +1,12 @@
 import logging
 from collections import Counter
 from dataclasses import dataclass
+from time import monotonic
 from typing import NamedTuple
 
-from .validation import MONEY_IN, MONEY_TYPES, internal_recipient
-
 from rules import CompilationError, RuleEngine
+
+from .validation import MONEY_IN, MONEY_TYPES, internal_recipient
 
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,14 @@ class Reservation:
 
 def error_reply(status, code):
     return Reply(status, {"error": code})
+
+
+PROCESSING_FAILED = error_reply(503, "PROCESSING_FAILED")
+
+
+def require_time(deadline):
+    if monotonic() >= deadline:
+        raise TimeoutError("Event processing deadline expired")
 
 
 def money_reply(decision, reasons, balance, *, matched=(), actions=(), facts=None, explanation):
@@ -52,25 +61,22 @@ class Bank:
         self.fraud_payees = set()
         self.engine = RuleEngine()
 
-    def process(self, event):
+    def process(self, event, deadline):
+        require_time(deadline)
         kind = event["type"]
-        try:
-            if kind in MONEY_TYPES:
-                reply = self.money(event)
-                if kind == "TRANSFER":
-                    self.transfer_payees[event["seq"]] = event["counterparty"]["account_id"]
-            elif kind == "SESSION_START":
-                reply = self.compile(event["config"]["rules"])
-            elif kind == "RULES_UPDATE":
-                reply = self.compile(event["rules"])
-            elif kind == "ANALYST_VERDICT":
-                self.verdict(event)
-                reply = Reply(200, ACK)
-            else:
-                reply = Reply(200, ACK)
-        except Exception:
-            logger.exception("Could not process event of type %s", kind)
-            return error_reply(400, "INVALID_FIELD")
+        if kind in MONEY_TYPES:
+            reply = self.money(event, deadline)
+            if kind == "TRANSFER":
+                self.transfer_payees[event["seq"]] = event["counterparty"]["account_id"]
+        elif kind == "SESSION_START":
+            reply = self.compile(event["config"]["rules"])
+        elif kind == "RULES_UPDATE":
+            reply = self.compile(event["rules"])
+        elif kind == "ANALYST_VERDICT":
+            self.verdict(event)
+            reply = Reply(200, ACK)
+        else:
+            reply = Reply(200, ACK)
 
         try:
             self.engine.record(event)
@@ -85,7 +91,7 @@ class Bank:
             return error_reply(422, "COMPILATION_FAILED")
         return Reply(200, ACK)
 
-    def money(self, event):
+    def money(self, event, deadline):
         account = event["account_id"]
         balance = self.balances[account]
         amount = event["amount"]
@@ -121,21 +127,28 @@ class Bank:
 
         if decision == "DECLINE" and outcome.freeze:
             actions.append({"type": "FREEZE", "account_id": account})
+
+        after = balance - amount if decision in ("HOLD", "APPROVE") else balance
+        reply = money_reply(
+            decision, reasons, after, matched=matched, actions=actions,
+            facts=facts, explanation=explanation,
+        )
+        # Evaluation can run slowly in a thread. Apply its result only while the
+        # original delivery is still eligible to affect the ledger.
+        require_time(deadline)
+        if actions:
             self.frozen.add(account)
 
         if decision == "HOLD":
             self.holds_by_hour[hour] += 1
             self.holds[event["seq"]] = Reservation(account, amount, recipient)
-            self.balances[account] -= amount
+            self.balances[account] = after
         elif decision == "APPROVE":
-            self.balances[account] -= amount
+            self.balances[account] = after
             if recipient is not None:
                 self.balances[recipient] += amount
 
-        return money_reply(
-            decision, reasons, self.balances[account], matched=matched, actions=actions,
-            facts=facts, explanation=explanation,
-        )
+        return reply
 
     def verdict(self, event):
         ref = event["ref_seq"]
