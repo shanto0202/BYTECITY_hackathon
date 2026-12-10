@@ -34,13 +34,13 @@ docker run --rm -p 8000:8000 -e PORT=8000 night-watch
 
 Create a Render Docker web service from the repo using `render.yaml` or equivalent settings. Keep one instance and one worker. The Docker command honors `PORT`, and Render checks `/health`. Automatic deploys are disabled so a verified revision stays pinned. If releasing another commit, deploy it explicitly and rerun Night 0 against the public URL before submissions lock.
 
-The cron-job.org job **Night Watch Render health** sends an unauthenticated GET to the public `/health` endpoint every five minutes. It uses the `Asia/Dhaka` time zone, expires on 12 December 2026 at 10 pm, and saves responses in the job history. A Render restart clears active sessions. [cron-job.org console](https://console.cron-job.org/jobs) · [Render free tier](https://render.com/docs/free)
+The cron-job.org job **Night Watch Render health** sends an unauthenticated GET to the public `/health` endpoint every five minutes. It uses the `Asia/Dhaka` time zone, expires on 12 December 2026 at 10 pm, and saves responses in the job history. A Render restart clears active sessions. [Cron job history](https://console.cron-job.org/jobs/9051220/history) · [Render free tier](https://render.com/docs/free)
 
 ## Event processing
 
 - Each session has its own sequencer, ledger, and engine. One drain task per session serializes ledger changes and rule history. Rule and ledger work runs in a thread to keep other sessions responsive.
 - Money events apply incoming credit, the frozen-account check, the available-balance check, rules, hourly hold capacity, freeze, and the final ledger effect in that order. Hold capacity is keyed by the Dhaka date and hour in `ts` and counts final holds.
-- Available balance reflects debits, reserves, and credits. A legitimate verdict captures an existing reserve and credits an INTERNAL recipient, while a fraud verdict releases the reserve. A fraud verdict on any processed transfer adds the payee to the session's confirmed-fraud set. Only final holds use analyst capacity, indexed by the transaction's local date and hour.
+- Available balance reflects debits, reserves, and credits. A legitimate verdict captures an existing reserve and credits an INTERNAL recipient, while a fraud verdict releases the reserve. A fraud verdict on any processed transfer adds the payee to the session's confirmed-fraud set.
 - A compilation failure takes its sequence's turn and its HTTP 422 replays on duplicates. Every valid event processed by the bank is recorded once after its decision is final. If bank processing unexpectedly raises, the sequencer stores HTTP 503 `PROCESSING_FAILED` at that sequence and continues.
 
 ## Assumptions
