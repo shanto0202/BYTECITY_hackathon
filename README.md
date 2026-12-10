@@ -18,7 +18,7 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 In another terminal with the virtual environment activated:
 
 ```sh
-python -m pytest -q
+pytest -q
 python tests/replay_night0.py
 python tests/replay_night0.py --url https://bytecity-night-watch-4u7q.onrender.com
 ```
@@ -34,12 +34,19 @@ docker run --rm -p 8000:8000 -e PORT=8000 night-watch
 
 Create a Render Docker web service from the repo using `render.yaml` or equivalent settings. Keep one instance and one worker. The Docker command honors `PORT`, and Render checks `/health`. Automatic deploys are disabled so a verified revision stays pinned. If releasing another commit, deploy it explicitly and rerun Night 0 against the public URL before submissions lock.
 
-The [hosted smoke check](https://github.com/shanto0202/BYTECITY_hackathon/actions/workflows/night-watch-health.yml) checks `/health` throughout the evaluation window, ending at 10 pm Bangladesh time on 12 December 2026. Render's free tier can spin down after 15 minutes without inbound traffic, and GitHub's scheduled runs can be delayed. A process restart or idle shutdown clears active sessions. [Render free tier](https://render.com/docs/free) · [GitHub scheduled workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+The cron-job.org job **Night Watch Render health** sends an unauthenticated GET to the public `/health` endpoint every five minutes. It uses the `Asia/Dhaka` time zone, expires on 12 December 2026 at 10 pm, and saves responses in the job history. A Render restart clears active sessions. [cron-job.org console](https://console.cron-job.org/jobs) · [Render free tier](https://render.com/docs/free)
 
-## Event processing and assumptions
+## Event processing
 
-- Validation checks the JSON object, then envelope and event-specific fields. For a known session, buffered and processed sequences are checked before account membership. Invalid input does not enter the queue. Required null fields are missing, except `counterparty.first_seen`, which requires the key and accepts null. `memo` is optional and nullable. Password-reset `method` accepts any string.
-- The request timestamps are real whole-second Bangladesh times. `received_at` cannot precede `ts`. Money events must name the configured customer who owns the account, and INTERNAL transfers must name a separate configured account. Future and unprocessed verdict references are valid and have no effect.
-- Each session has its own sequencer and engine. One drain task per session serializes ledger changes and rule history. For a gap it uses the arrival time of the oldest waiting delivery and the configured timeout, capped at six seconds. Expired slots before the next buffered sequence are skipped together. Duplicate requests share the original result. Comparisons include every supplied field, including `received_at`, and ignore JSON object key order. A completed session still serves stored replies.
+- Each session has its own sequencer, ledger, and engine. One drain task per session serializes ledger changes and rule history. Rule and ledger work runs in a thread to keep other sessions responsive.
+- Money events apply incoming credit, the frozen-account check, the available-balance check, rules, hourly hold capacity, freeze, and the final ledger effect in that order. Hold capacity is keyed by the Dhaka date and hour in `ts` and counts final holds.
 - Available balance reflects debits, reserves, and credits. A legitimate verdict captures an existing reserve and credits an INTERNAL recipient, while a fraud verdict releases the reserve. A fraud verdict on any processed transfer adds the payee to the session's confirmed-fraud set. Only final holds use analyst capacity, indexed by the transaction's local date and hour.
-- The compiler owns rule text and feature history. A compilation failure takes its sequence's turn and its HTTP 422 replays on duplicates. Every valid processed event reaches engine history once, after its decision is final.
+- A compilation failure takes its sequence's turn and its HTTP 422 replays on duplicates. Every valid event processed by the bank is recorded once after its decision is final. If bank processing unexpectedly raises, the sequencer stores HTTP 503 `PROCESSING_FAILED` at that sequence and continues.
+
+## Assumptions
+
+- Validation checks JSON syntax and object type, then the envelope in this order: `session_id`, `seq`, `type`, `ts`, `received_at`. It then checks that the event type is known and `received_at` is at or after `ts`, followed by required and typed event fields, declared nested blocks, and START configuration and accounts. Session existence comes next, followed by duplicate or mismatch checks, stale or closed sequence checks, account membership, then account ownership and the requirement for a distinct INTERNAL recipient. Within each schema, the first failing field determines the response. HTTP 400 never queues an event or advances a sequence.
+- Required null fields count as missing. The `counterparty.first_seen` key is required and nullable, `memo` is optional and nullable, and password-reset `method` accepts any string. Timestamps must be real whole-second Dhaka times. Sequence numbers govern processing order. Rulesets arrive as objects and the rule engine handles compilation.
+- Payload identity compares the full decoded JSON object, including `received_at` and extra fields, with object keys sorted. A pending duplicate shares the original result. A completed session serves stored replies and returns `STALE_SEQ` for a new sequence.
+- For a missing sequence, the timer starts from the arrival of the oldest waiting delivery. The wait is `min(gap_timeout_ms / 1000, 6.0)` seconds. At expiry the sequencer skips all missing sequence numbers before the lowest buffered delivery, then continues processing. A skipped sequence returns HTTP 409 `STALE_SEQ`. The HTTP budget is 6.75 seconds, with a 6.5-second processing deadline checked before queued work and before applying a money-out rule result. Requests that hit the HTTP deadline return HTTP 503.
+- Future, skipped, or unknown verdict references get an ACK and have no effect. A verdict on a transfer with no open hold has no ledger effect. A FRAUD verdict can still mark its payee.
