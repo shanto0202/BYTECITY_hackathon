@@ -72,7 +72,7 @@ _TOK = re.compile(
     r"|(?P<ANYN>\b(?:any one|any|at least one|one) of (?:these|the following|those)(?: (?P<bn>two|three|four|five|six))?(?: things| conditions)?(?: (?:is true|holds|is met))?\s*:?)"
     r"|(?P<NTH>\b(?P<cn>two|three|four|five|six|\d) (?:things|conditions)(?: (?:come together|are true|hold|are met|all hold|must hold|all come together))?\s*:?)"
     r"|(?P<AND>,?\s*\band\b(?: on top of (?:both of )?(?:that|those|these|all of those)| in addition(?: to (?:that|those))?| also)?)"
-    r"|(?P<OR>,?\s*\bor\b)"
+    r"|(?P<OR>(?<!missing),?\s*\bor\b(?!\s+null))"
     r"|(?P<BOTH>\bboth\b)"
     r"|(?P<EITHER>\beither\b)"
     r"|(?P<COMMA>[,;:])",
@@ -83,7 +83,15 @@ def protect(cond: str):
     store: list[list[str]] = []
     cond = re.sub(r"contains any of (?:these|the following)\s*(?:,\s*ignoring case)?\s*:?", " containsany ", cond, flags=re.I)
     cond = re.sub(r"contains any of\s*(?:,\s*ignoring case)?\s*:?", " containsany ", cond, flags=re.I)
-    cond = re.sub(r"(?<!any )(?<!least )(one|none) of (?:these|the following)\s*:?", r"  of ", cond, flags=re.I)
+    cond = re.sub(r"(?<!any )(?<!least )\b(one|none) of (?:these|the following)\s*:?", r" \1 of ", cond, flags=re.I)
+    # numeric value lists: "one of 0, 1, 2" -> quoted-style placeholders holding ints
+    def numlist(m):
+        ph = []
+        for x in re.findall(r"-?\d+", m.group(2)):
+            store.append([int(x)])
+            ph.append(f"«q{len(store)-1}»")
+        return f" {m.group(1)} of " + ", ".join(ph) + " "
+    cond = re.sub(r"\b(one|none) of\s+(-?\d+(?:\s*(?:,\s*or|,\s*and|,|or|and)\s*-?\d+)*)", numlist, cond, flags=re.I)
     # quoted strings
     def q(m):
         store.append([m.group(1)])
@@ -144,7 +152,7 @@ def lex(cond: str):
     return toks
 
 
-_AGG = re.compile(r"number of|how many|sum|total|largest|biggest|highest|maximum|minutes? since|time since|containsany|percentage")
+_AGG = re.compile(r"\bnumber of\b|\bhow many\b|\bsum\b|\btotal\b|\blargest\b|\bbiggest\b|\bhighest\b|\bmaximum\b|minutes? since|time since|containsany|\bpercentage\b")
 
 
 def _incomplete(v: str) -> bool:
@@ -152,17 +160,20 @@ def _incomplete(v: str) -> bool:
     if not _AGG.search(s):
         return False
     s, _w = strip_window(s)
-    return not re.search(r"\d|«l\d+»|missing or null|true|false", s)
+    return not re.search(r"\d|«l\d+»|missing or null|\btrue\b|\bfalse\b", s)
 
 
 def merge_incomplete(toks):
+    """Re-join a leaf that was cut by commas / and / or inside its own description."""
     toks = list(toks)
     out = []
     i = 0
     while i < len(toks):
         k, v = toks[i]
-        if k == "TEXT" and _incomplete(v) and i + 2 < len(toks) and toks[i + 1][0] == "COMMA" and toks[i + 2][0] == "TEXT":
-            toks[i + 2] = ("TEXT", v + " " + toks[i + 2][1])
+        if k == "TEXT" and _incomplete(v) and i + 2 < len(toks) and toks[i + 1][0] in ("COMMA", "AND", "OR") \
+                and toks[i + 2][0] == "TEXT":
+            glue = {"COMMA": " ", "AND": " and ", "OR": " or "}[toks[i + 1][0]]
+            toks[i + 2] = ("TEXT", v + glue + toks[i + 2][1])
             i += 2
             continue
         out.append(toks[i])
@@ -312,6 +323,43 @@ def leaf(fact, op, value):
 
 def undefined_leaf():
     return leaf(UNDEFINED, "eq", True)
+
+
+
+def num_leaf(fact, s, lists):
+    """Leaf over a numeric fact. Handles is_missing, a quoted string (type mismatch tests) and plain numbers."""
+    if re.search(r"missing or null|\bis missing\b", s):
+        return leaf(fact, "is_missing", None)
+    if lookup_list(s, lists) is not None and not re.search(r"\d", re.sub(r"«l\d+»", " ", s)):
+        so = str_op(s, lists)
+        if so:
+            return leaf(fact, *so)
+    ml = re.search(r"\b(is one of|is none of|one of|none of)\s+(-?\d+(?:\s*(?:,\s*or|,\s*and|,|or|and)\s*-?\d+)*)", s)
+    if ml:
+        nums = [int(x) for x in re.findall(r"-?\d+", ml.group(2))]
+        return leaf(fact, "not_in" if "none" in ml.group(1) else "in", nums)
+    no = numeric_op(re.sub(r"«l\d+»", " ", s))
+    return leaf(fact, *no) if no else undefined_leaf()
+
+
+def bool_leaf(fact, val, s, lists):
+    """Leaf over a boolean fact; honours 'the number N' / 'the string "x"' type probes and explicit true/false."""
+    if re.search(r"missing or null|\bis missing\b", s):
+        return leaf(fact, "is_missing", None)
+    m = re.search(r"the number (-?\d+)", s)
+    if m:
+        return leaf(fact, "neq" if re.search(r"not equal|other than", s) else "eq", int(m.group(1)))
+    if lookup_list(s, lists) is not None:
+        so = str_op(s, lists)
+        if so:
+            return leaf(fact, *so)
+    if re.search(r"\bfalse\b", s):
+        val = False
+    elif re.search(r"\btrue\b", s):
+        val = True
+    if re.search(r"is not equal to|something other than", s) and re.search(r"\b(?:true|false)\b", s):
+        return leaf(fact, "neq", val)
+    return leaf(fact, "eq", val)
 
 
 # kinds ---------------------------------------------------------------------------
@@ -522,35 +570,30 @@ def parse_leaf(seg: str, lists) -> Optional[dict]:
 
     # ---------- built-ins
     if re.search(r"percent|%", s) and re.search(r"monthly|average", s):
-        no = numeric_op(s)
-        return leaf("txn.amount_pct_of_monthly_avg", *no) if no else undefined_leaf()
+        return num_leaf("txn.amount_pct_of_monthly_avg", s, lists)
     if re.search(r"\bbeneficiar", s) and re.search(r"minutes?", s) and re.search(r"added|saved|add\b", s) and re.search(r"payee|beneficiar", s) and re.search(r"since|ago|passed", s):
         if "missing or null" in s:
             return leaf("counterparty.mins_since_beneficiary_add", "is_missing", None)
-        no = numeric_op(s)
-        return leaf("counterparty.mins_since_beneficiary_add", *no) if no else undefined_leaf()
+        return num_leaf("counterparty.mins_since_beneficiary_add", s, lists)
     if re.search(r"confirmed|fraudster", s) and re.search(r"payee|recipient|beneficiary", s) and not window:
         val = not re.search(r"not (?:been )?confirmed|never (?:been )?confirmed|hasn't|has not|isn't|is not|have not|haven't|unconfirmed", s)
         if re.search(r"\bfalse\b", s):
             val = False
         if re.search(r"\btrue\b", s):
             val = True
-        return leaf("counterparty.confirmed_fraud", "eq", val)
+        return bool_leaf("counterparty.confirmed_fraud", val, s, lists)
     if re.search(r"first paid|days ago|first_seen|first seen", s) and re.search(r"payee|recipient", s) and re.search(r"days?", s) and "minutes" not in s:
         if "missing or null" in s:
             return leaf("counterparty.first_seen_days", "is_missing", None)
-        no = numeric_op(s)
-        return leaf("counterparty.first_seen_days", *no) if no else undefined_leaf()
+        return num_leaf("counterparty.first_seen_days", s, lists)
     if re.search(r"\bhour\b", s) and not re.search(r"hourly|per hour|an hour", s):
         if "missing or null" in s:
             return leaf("txn.hour", "is_missing", None)
-        no = numeric_op(s)
-        return leaf("txn.hour", *no) if no else undefined_leaf()
+        return num_leaf("txn.hour", s, lists)
     if re.search(r"\bbalance\b|could still spend|still spend|available funds|available to spend", s):
         if "missing or null" in s:
             return leaf("account.balance", "is_missing", None)
-        no = numeric_op(s)
-        return leaf("account.balance", *no) if no else undefined_leaf()
+        return num_leaf("account.balance", s, lists)
     if re.search(r"payee|recipient", s) and re.search(r"never (?:been )?paid|not (?:been )?paid|has not paid|have not paid|hasn't paid|haven't paid|first time|new payee|new to the customer|paid before|already paid|previously paid|existing payee|not a new|is new|never sent|has paid|have paid", s) and not window:
         pos = bool(re.search(r"never (?:been )?paid|not (?:been )?paid before|has not paid|have not paid|hasn't paid|haven't paid|first time|is new|new payee|never sent", s))
         neg_new = bool(re.search(r"not a new|existing payee|already paid|previously paid|has paid|have paid", s)) and not pos
@@ -563,14 +606,14 @@ def parse_leaf(seg: str, lists) -> Optional[dict]:
         if m:
             return leaf("counterparty.is_new", "eq", int(m.group(1)))
         m = re.search(r"the string «q?l?(\d+)»", s)
-        return leaf("counterparty.is_new", "eq", val)
+        return bool_leaf("counterparty.is_new", val, s, lists)
     if re.search(r"\bhome\b", s) and not lookup_list(s, lists) and not re.search(r"usual|home_geo", s) and not window:
         val = not re.search(r"\bnot\b|away from|outside|isn't|different from|other than|far from", s)
         if re.search(r"\bfalse\b", s):
             val = False
         if re.search(r"\btrue\b", s):
             val = True
-        return leaf("txn.geo_is_home", "eq", val)
+        return bool_leaf("txn.geo_is_home", val, s, lists)
 
     # ---------- features
     f = detect_feature(s, window)
@@ -591,8 +634,7 @@ def parse_leaf(seg: str, lists) -> Optional[dict]:
             s2 = re.sub(r"(?:of\s+)?(?:at most|no more than|up to)?\s*100\s*(?:taka)?\s*(?:orless)?", " ", s2, count=1)
         if feat.filt == "big":
             s2 = re.sub(r"(?:of\s+)?(?:at least)?\s*10000\s*(?:taka)?\s*(?:ormore)?", " ", s2, count=1)
-        no = numeric_op(s2)
-        return leaf(f, *no) if no else undefined_leaf()
+        return num_leaf(f, s2, lists)
 
     # ---------- event fields
     if "missing or null" in s:
@@ -602,14 +644,11 @@ def parse_leaf(seg: str, lists) -> Optional[dict]:
                 return leaf(fact, "is_missing", None)
         return undefined_leaf()
     if re.search(r"average monthly|monthly average|avg", s):
-        no = numeric_op(s)
-        return leaf("event.customer.avg_monthly_out", *no) if no else undefined_leaf()
+        return num_leaf("event.customer.avg_monthly_out", s, lists)
     if re.search(r"days old|account (?:age|is|was|has been|opened)|opened", s) and re.search(r"days?", s) and re.search(r"account|opened", s) and not re.search(r"inactive|last active", s):
-        no = numeric_op(s)
-        return leaf("event.customer.account_age_days", *no) if no else undefined_leaf()
+        return num_leaf("event.customer.account_age_days", s, lists)
     if re.search(r"last active|inactive|active .*days|days since the customer was last active|dormant", s) and re.search(r"days?", s):
-        no = numeric_op(s)
-        return leaf("event.customer.last_active_days", *no) if no else undefined_leaf()
+        return num_leaf("event.customer.last_active_days", s, lists)
     if re.search(r"age band|\baged\b|age group|years old", s):
         return enum_leaf("event.customer.age_band", s, lists)
     if re.search(r"segment|elderly|student|salaried|business|expat|general customer|general segment", s) and not re.search(r"memo|merchant", s):
@@ -627,13 +666,12 @@ def parse_leaf(seg: str, lists) -> Optional[dict]:
             val = False
         if re.search(r"\btrue\b", s):
             val = True
-        return leaf("event.success", "eq", val)
+        return bool_leaf("event.success", val, s, lists)
     if re.search(r"\bsuccess\b", s):
         val = not re.search(r"\bfalse\b|fail|not succ", s)
-        return leaf("event.success", "eq", val)
+        return bool_leaf("event.success", val, s, lists)
     if re.search(r"reference|ref_seq|refers to|about the event", s):
-        no = numeric_op(s)
-        return leaf("event.ref_seq", *no) if no else undefined_leaf()
+        return num_leaf("event.ref_seq", s, lists)
     for pat, fact in STR_FIELDS:
         if re.search(pat, s):
             so = str_op(s, lists)
@@ -642,9 +680,8 @@ def parse_leaf(seg: str, lists) -> Optional[dict]:
             if fact in ("event.card_id", "event.device_id", "event.merchant.id", "event.geo"):
                 continue
             return undefined_leaf()
-    if re.search(r"\bamount\b|taka", s) and re.search(r"\d", s):
-        no = numeric_op(s)
-        return leaf("event.amount", *no) if no else undefined_leaf()
+    if re.search(r"\bamount\b|taka", s) and re.search(r"\d|«l\d+»", s):
+        return num_leaf("event.amount", s, lists)
     # event type: "it is a transfer", "the event is a card payment"
     for p, v in EVENT_TYPES:
         if re.search(p, s) and re.search(r"\bis\b|\bwas\b|it's|\bit is\b|event|a transfer|a card|a login", s):
