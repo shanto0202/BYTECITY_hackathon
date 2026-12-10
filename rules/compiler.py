@@ -540,8 +540,8 @@ STR_FIELDS = [
     (r"beneficiary'?s? name|saved payee'?s? name|name of the (?:saved )?beneficiary", "event.beneficiary.name"),
     (r"beneficiary account|account (?:that was )?saved as a payee|saved payee'?s? account|account saved", "event.beneficiary.account_id"),
     (r"\bagent\b", "event.agent_id"),
-    (r"merchant'?s? country|merchant country|country of the merchant|merchant is in", "event.merchant.country"),
-    (r"merchant sells|category of the merchant|merchant category|merchant'?s? category|sells", "event.merchant.category"),
+    (r"merchant'?s? country|merchant country|country of the merchant|merchant is in|merchant .*country|country .*merchant", "event.merchant.country"),
+    (r"merchant sells|category of the merchant|merchant category|merchant'?s? category|merchant .*category|category .*merchant|sells", "event.merchant.category"),
     (r"merchant", "event.merchant.id"),
     (r"biller|bill category|kind of bill|type of bill|category of the bill", "event.biller_category"),
     (r"who paid the salary|salary .*paid by|source of the salary|salary source|salary came from", "event.source"),
@@ -643,6 +643,13 @@ def parse_leaf(seg: str, lists) -> Optional[dict]:
             if re.search(pat, s):
                 return leaf(fact, "is_missing", None)
         return undefined_leaf()
+    if lookup_list(s, lists) is not None:
+        # a quoted value names its field by the words around it (merchant category, payee bank, memo ...)
+        for pat, fact in STR_FIELDS:
+            if re.search(pat, s):
+                so = str_op(s, lists)
+                if so:
+                    return leaf(fact, *so)
     if re.search(r"average monthly|monthly average|avg", s):
         return num_leaf("event.customer.avg_monthly_out", s, lists)
     if re.search(r"days old|account (?:age|is|was|has been|opened)|opened", s) and re.search(r"days?", s) and re.search(r"account|opened", s) and not re.search(r"inactive|last active", s):
