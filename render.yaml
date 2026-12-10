@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: bytecity-night-watch
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    healthCheckPath: /health
+    autoDeployTrigger: 'off'

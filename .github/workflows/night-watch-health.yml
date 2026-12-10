@@ -1,0 +1,24 @@
+name: Night Watch hosted smoke check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3/6 * 10-12 12 *'
+
+permissions: {}
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      HEALTH_URL: https://bytecity-night-watch-4u7q.onrender.com/health
+    steps:
+      - name: Verify the public Render endpoint during the evaluation window
+        shell: bash
+        run: |
+          if [[ "$(date -u +%s)" -ge "$(date -u -d '2026-12-12 16:00:00' +%s)" ]]; then
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 85 --retry 2 --retry-max-time 90 "$HEALTH_URL" |
+            python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin) == {"status":"ok"} else 1)'
